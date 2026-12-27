@@ -21,14 +21,15 @@ const DEBUG_EMOTICON: &str = "(o_O)";
 /// Separator for output.
 const OUTPUT_SEPARATOR: &str = "---";
 
-/// Checks if the given arguments exist.
+/// Returns true if every probe reported the shell's command-not-found status.
 fn check_args<'a, ArgsIter: Iterator<Item = &'a str>, Output: Write>(
     cmd: &str,
     args: ArgsIter,
     verbose: bool,
     timeout: u64,
     output: &mut Output,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut missing = true;
     for arg in args {
         let command = format!("{} {}", cmd, arg);
         writeln!(
@@ -48,6 +49,7 @@ fn check_args<'a, ArgsIter: Iterator<Item = &'a str>, Output: Write>(
             .terminate_for_timeout()
             .wait()?
             .ok_or_else(|| Error::TimeoutError(timeout))?;
+        missing &= cmd_out.status.code() == Some(127);
         if cmd_out.status.success() {
             writeln!(
                 output,
@@ -90,7 +92,59 @@ fn check_args<'a, ArgsIter: Iterator<Item = &'a str>, Output: Write>(
             }
         }
     }
-    Ok(())
+    Ok(missing)
+}
+
+/// Rank nearby executable names without running any of them.
+#[cfg(unix)]
+fn suggestions(cmd: &str, path: &std::ffi::OsStr, cwd: &std::path::Path) -> Vec<String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let is_executable = |file: std::path::PathBuf| {
+        file.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    let is_name = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('-')
+            && s.chars().all(|c| c.is_alphanumeric() || "-_+.".contains(c))
+    };
+    if !is_name(cmd) {
+        return Vec::new();
+    }
+
+    // Empty PATH entries refer to the current directory. A directory may
+    // allow searching by name even when its contents cannot be listed.
+    let dirs: Vec<_> = std::env::split_paths(path)
+        .map(|dir| cwd.join(dir))
+        .collect();
+    if dirs.iter().any(|dir| is_executable(dir.join(cmd))) {
+        return Vec::new();
+    }
+
+    let len = cmd.chars().count();
+    let limit = if len < 3 { 1 } else { 2 };
+    let mut matches = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !is_name(&name) || len.abs_diff(name.chars().count()) > limit {
+                continue;
+            }
+            let distance = strsim::osa_distance(cmd, &name);
+            if distance != 0 && distance <= limit && is_executable(entry.path()) {
+                matches.push((distance, name));
+            }
+        }
+    }
+    matches.sort_unstable();
+    matches.dedup();
+    matches.into_iter().take(3).map(|(_, name)| name).collect()
 }
 
 /// Shows command-line help about the given command.
@@ -107,6 +161,8 @@ pub fn get_args_help<Output: Write>(
         if args.is_empty() {
             return Ok(());
         }
+        let mut checked = false;
+        let mut missing = true;
         for arg_variants in [
             (config.check_version).then(|| &args[0]),
             (config.check_help && args.len() >= 2).then(|| &args[1]),
@@ -114,7 +170,8 @@ pub fn get_args_help<Output: Write>(
         .iter()
         .flatten()
         {
-            check_args(
+            checked |= !arg_variants.is_empty();
+            missing &= check_args(
                 cmd,
                 arg_variants.iter().map(|v| v.as_str()),
                 verbose,
@@ -123,6 +180,19 @@ pub fn get_args_help<Output: Write>(
                     .unwrap_or_else(|| Config::default().timeout.unwrap_or_default()),
                 output,
             )?;
+        }
+        if checked && missing {
+            #[cfg(unix)]
+            if let Some(path) = std::env::var_os("PATH") {
+                let names = suggestions(cmd, &path, std::path::Path::new("."));
+                if !names.is_empty() {
+                    writeln!(
+                        output,
+                        "'{cmd}' not found. Did you mean {}?",
+                        names.join(", ")
+                    )?;
+                }
+            }
         }
     }
     Ok(())
@@ -134,6 +204,50 @@ mod tests {
     use crate::helper::args::common::{HelpArg, VersionArg};
     use pretty_assertions::assert_eq;
     use std::path::PathBuf;
+
+    #[cfg(unix)]
+    #[test]
+    fn test_command_suggestions() -> Result<()> {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::{env, fs};
+
+        let dir = env::temp_dir().join(format!("halp-suggestions-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let git = dir.join("git");
+        fs::write(&git, "")?;
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o755))?;
+        for name in ["gti3", "gti2", "gti4", "gti\n", "gtime"] {
+            symlink(&git, dir.join(name))?;
+        }
+        fs::create_dir(dir.join("gt"))?;
+        fs::write(dir.join("gi"), "")?;
+
+        let path = env::join_paths([&dir, &dir]).expect("valid test path");
+        let names = suggestions("gti", &path, &dir);
+        let exact = suggestions("git", &path, &dir);
+        let explicit = suggestions("./gti", &path, &dir);
+        let distant = suggestions("unrelated", &path, &dir);
+
+        let cwd = dir.join("work");
+        fs::create_dir(&cwd)?;
+        symlink(&git, cwd.join("gti"))?;
+        let path = env::join_paths([&dir, &PathBuf::new()]).expect("valid test path");
+        let local = suggestions("gti", &path, &cwd);
+        let from_cwd = suggestions("git", std::ffi::OsStr::new(""), &cwd);
+        fs::set_permissions(&cwd, fs::Permissions::from_mode(0o111))?;
+        let search_only = suggestions("gti", &path, &cwd);
+        fs::set_permissions(&cwd, fs::Permissions::from_mode(0o755))?;
+        fs::remove_dir_all(dir)?;
+
+        assert_eq!(names, ["git", "gti2", "gti3"]);
+        assert!(exact.is_empty());
+        assert!(explicit.is_empty());
+        assert!(distant.is_empty());
+        assert!(local.is_empty());
+        assert_eq!(from_cwd, ["gti"]);
+        assert!(search_only.is_empty());
+        Ok(())
+    }
 
     /// Returns the path of the test binary.
     fn get_test_bin() -> String {
@@ -175,13 +289,14 @@ halp 0.1.0
     #[test]
     fn test_check_help_args() -> Result<()> {
         let mut output = Vec::new();
-        check_args(
+        let missing = check_args(
             &get_test_bin(),
             HelpArg::variants().iter().rev().map(|v| v.as_str()),
             true,
             5,
             &mut output,
         )?;
+        assert!(!missing);
         assert_eq!(
             r"(°ロ°)  checking 'test -H'
 (×﹏×)      fail '-H' argument not found.
@@ -205,8 +320,8 @@ Usage: test
 
 For more information, try '--help'.
 ---
-(°ロ°)  checking 'test --help'
-\(^ヮ^)/ success '--help' argument found!
+(°ロ°)  checking 'test -h'
+\(^ヮ^)/ success '-h' argument found!
 ---
 Usage: test
 

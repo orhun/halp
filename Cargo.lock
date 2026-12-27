@@ -293,6 +293,7 @@ dependencies = [
  "pretty_assertions",
  "process_control",
  "serde",
+ "strsim",
  "thiserror",
  "toml",
  "ureq",
