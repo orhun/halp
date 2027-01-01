@@ -229,6 +229,8 @@ Options:
   -V, --version        Print version
 ```
 
+On Unix, if every check reports that a command is missing, `halp` suggests up to three similar executable names from `PATH`. For example, `halp gti` can suggest `git`. It never runs the suggested commands.
+
 ### `plz`
 
 ```
